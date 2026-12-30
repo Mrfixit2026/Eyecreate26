@@ -1,0 +1,6 @@
+@OTW.Api_HostAddress = http://localhost:5269
+
+GET {{OTW.Api_HostAddress}}/health
+Accept: application/json
+
+###
