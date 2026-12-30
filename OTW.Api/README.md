@@ -17,9 +17,20 @@ that account, then use `POST /api/organizations` to create a district and its
 first DistrictAdmin account. No default credentials are included.
 
 The default SQLite file is stored in the user's local application data
-directory. Set `OTW_DATABASE_PATH` to choose another location; use a private
-directory for the database and its data-protection keys, which are kept beside
-the file so local sessions survive restarts. Back up and protect both together.
+directory. Set `OTW_DATABASE_PATH` to choose another location. SQLite is for
+local single-instance development only. For PostgreSQL, set
+`OTW_DATABASE_PROVIDER=postgres`, `OTW_DATABASE_HOST`, `OTW_DATABASE_NAME`,
+`OTW_DATABASE_USER` and `OTW_DATABASE_PASSWORD`. The Data Protection key ring
+is stored in the database and shared across instances. Production at-rest
+protection is provided by the Google Cloud KMS-encrypted Cloud SQL disk in the
+GCP scaffold.
+
+`POST /api/bootstrap` requires a high-entropy `OTW_BOOTSTRAP_TOKEN` setting in
+the `X-OTW-Bootstrap-Token` header. The API fails closed when the token is not
+configured. Keep it out of source control and disable the setting after the
+first administrator is created. The configured token must contain at least 32
+UTF-8 bytes. For local setup, set the token in the process environment before
+running the API; do not add it to application settings.
 
 Run the foundation smoke test after building the service:
 
@@ -43,9 +54,9 @@ queries come from the authenticated session, not request parameters.
 
 ## Before a real pilot
 
-Do not expose `/api/bootstrap` publicly during deployment; restrict it to a
-trusted provisioning path and disable it after setup. Put the API behind TLS,
-use a managed production database and protected shared data-protection keys,
-and add account recovery, invitations, audit history, retention controls, and
-operational monitoring before storing student or trip data. The current
+Use the Google Cloud scaffold in `infra/gcp` for production database and key
+storage. Put the API behind TLS, temporarily mount the bootstrap secret only
+during provisioning, and remove that mount and service-account access after
+setup. Add account recovery, invitations, audit history, retention controls,
+and operational monitoring before storing student or trip data. The current
 service is a foundation prototype, not a production-ready student-data system.

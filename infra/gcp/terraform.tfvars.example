@@ -1,0 +1,6 @@
+project_id     = "replace-with-project-id"
+region         = "us-central1"
+deploy_service = false
+
+# Keep false except during one-time first-party bootstrap.
+bootstrap_enabled = false

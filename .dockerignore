@@ -1,0 +1,11 @@
+.git/
+**/bin/
+**/obj/
+publish/
+**/.terraform/
+**/*.tfstate*
+infra/gcp/terraform.tfvars
+infra/gcp/backend.hcl
+infra/gcp/.bootstrap-token
+On_the_Way_School_Bus_Tracker_Presentation.pptx
+Python Install Manager Installer.exe

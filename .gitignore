@@ -2,3 +2,9 @@
 **/obj/
 publish/
 OTW.Api/data/
+infra/gcp/.terraform/
+infra/gcp/terraform.tfstate*
+infra/gcp/*.tfplan
+infra/gcp/terraform.tfvars
+infra/gcp/backend.hcl
+infra/gcp/.bootstrap-token

@@ -13,13 +13,16 @@ class FoundationSmokeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp_directory = tempfile.TemporaryDirectory(prefix="otw-smoke-")
+        cls.bootstrap_token = "local-smoke-bootstrap-token-with-32-bytes"
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             cls.port = sock.getsockname()[1]
 
         cls.base_url = f"http://127.0.0.1:{cls.port}"
-        environment = os.environ | {
+        cls.environment = os.environ | {
+            "OTW_DATABASE_PROVIDER": "sqlite",
             "OTW_DATABASE_PATH": os.path.join(cls.temp_directory.name, "otw.db"),
+            "OTW_BOOTSTRAP_TOKEN": cls.bootstrap_token,
             "ASPNETCORE_ENVIRONMENT": "Development",
         }
         cls.server = subprocess.Popen(
@@ -35,7 +38,7 @@ class FoundationSmokeTest(unittest.TestCase):
                 cls.base_url,
             ],
             cwd=os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")),
-            env=environment,
+            env=cls.environment,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -67,15 +70,17 @@ class FoundationSmokeTest(unittest.TestCase):
         return urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
 
     @classmethod
-    def request(cls, path, method="GET", payload=None, opener=None):
+    def request(cls, path, method="GET", payload=None, opener=None, headers=None, base_url=None):
         data = None if payload is None else json.dumps(payload).encode()
         request = urllib.request.Request(
-            cls.base_url + path,
+            (base_url or cls.base_url) + path,
             data=data,
             method=method,
         )
         if data is not None:
             request.add_header("Content-Type", "application/json")
+        for name, value in (headers or {}).items():
+            request.add_header(name, value)
         try:
             with (opener or urllib.request.build_opener()).open(request, timeout=5) as response:
                 body = response.read()
@@ -91,8 +96,25 @@ class FoundationSmokeTest(unittest.TestCase):
             "password": "Platform-Password-123!",
         }
         self.assertEqual(self.request("/api/schools")[0], 401)
-        self.assertEqual(self.request("/api/bootstrap", "POST", platform_credentials)[0], 201)
-        self.assertEqual(self.request("/api/bootstrap", "POST", platform_credentials)[0], 409)
+        self.assertEqual(self.request("/api/bootstrap", "POST", platform_credentials)[0], 401)
+        self.assertEqual(
+            self.request(
+                "/api/bootstrap",
+                "POST",
+                platform_credentials,
+                headers={"X-OTW-Bootstrap-Token": self.bootstrap_token},
+            )[0],
+            201,
+        )
+        self.assertEqual(
+            self.request(
+                "/api/bootstrap",
+                "POST",
+                platform_credentials,
+                headers={"X-OTW-Bootstrap-Token": self.bootstrap_token},
+            )[0],
+            409,
+        )
 
         platform = self.client()
         self.assertEqual(
@@ -136,6 +158,63 @@ class FoundationSmokeTest(unittest.TestCase):
             )[0],
             200,
         )
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            second_port = sock.getsockname()[1]
+        second_base_url = f"http://127.0.0.1:{second_port}"
+        second_environment = self.environment.copy()
+        second_environment.pop("OTW_BOOTSTRAP_TOKEN")
+        second_server = subprocess.Popen(
+            [
+                "dotnet",
+                "run",
+                "--no-build",
+                "-c",
+                "Release",
+                "--project",
+                "OTW.Api",
+                "--urls",
+                second_base_url,
+            ],
+            cwd=os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")),
+            env=second_environment,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            for _ in range(80):
+                try:
+                    status, _ = self.request("/health", base_url=second_base_url)
+                    if status == 200:
+                        break
+                    time.sleep(0.25)
+                except urllib.error.URLError:
+                    if second_server.poll() is not None:
+                        raise RuntimeError("Second API process exited before becoming healthy")
+                    time.sleep(0.25)
+            else:
+                raise RuntimeError("Second API instance did not become healthy")
+            self.assertEqual(
+                self.request("/api/auth/me", opener=north, base_url=second_base_url)[0],
+                200,
+            )
+            self.assertEqual(
+                self.request(
+                    "/api/bootstrap",
+                    "POST",
+                    platform_credentials,
+                    base_url=second_base_url,
+                )[0],
+                503,
+            )
+        finally:
+            second_server.terminate()
+            try:
+                second_server.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                second_server.kill()
+                second_server.wait()
+
         self.assertEqual(
             self.request("/api/schools", "POST", {"name": "Oak Elementary"}, north)[0],
             201,

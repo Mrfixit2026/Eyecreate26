@@ -1,35 +1,79 @@
+using System.Data.Common;
 using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.DataProtection.KeyManagement;
+using Microsoft.AspNetCore.DataProtection.Repositories;
+using Microsoft.Data.Sqlite;
+using Npgsql;
 using OTW.Api;
 
 var builder = WebApplication.CreateBuilder(args);
-var configuredDatabasePath = Environment.GetEnvironmentVariable("OTW_DATABASE_PATH");
-var databasePath = Path.GetFullPath(string.IsNullOrWhiteSpace(configuredDatabasePath)
-    ? Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "OnTheWay",
-        "otw.db")
-    : configuredDatabasePath);
-var dataDirectory = Path.GetDirectoryName(databasePath)!;
-Directory.CreateDirectory(dataDirectory);
-if (string.IsNullOrWhiteSpace(configuredDatabasePath) && !OperatingSystem.IsWindows())
+var databaseProvider = (builder.Configuration["OTW_DATABASE_PROVIDER"] ?? "sqlite")
+    .Trim()
+    .ToLowerInvariant();
+string connectionString;
+if (databaseProvider == "sqlite")
 {
-    File.SetUnixFileMode(
-        dataDirectory,
-        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    var configuredDatabasePath = builder.Configuration["OTW_DATABASE_PATH"];
+    var databasePath = Path.GetFullPath(string.IsNullOrWhiteSpace(configuredDatabasePath)
+        ? Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "OnTheWay",
+            "otw.db")
+        : configuredDatabasePath);
+    var dataDirectory = Path.GetDirectoryName(databasePath)!;
+    Directory.CreateDirectory(dataDirectory);
+    if (string.IsNullOrWhiteSpace(configuredDatabasePath) && !OperatingSystem.IsWindows())
+    {
+        File.SetUnixFileMode(
+            dataDirectory,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+
+    connectionString = new SqliteConnectionStringBuilder
+    {
+        DataSource = databasePath,
+        ForeignKeys = true,
+        DefaultTimeout = 5
+    }.ToString();
 }
-var keyDirectory = Path.Combine(dataDirectory, "keys");
-Directory.CreateDirectory(keyDirectory);
+else if (databaseProvider == "postgres")
+{
+    connectionString = new NpgsqlConnectionStringBuilder
+    {
+        Host = builder.Configuration["OTW_DATABASE_HOST"]
+            ?? throw new InvalidOperationException("OTW_DATABASE_HOST is required for PostgreSQL."),
+        Database = builder.Configuration["OTW_DATABASE_NAME"]
+            ?? throw new InvalidOperationException("OTW_DATABASE_NAME is required for PostgreSQL."),
+        Username = builder.Configuration["OTW_DATABASE_USER"]
+            ?? throw new InvalidOperationException("OTW_DATABASE_USER is required for PostgreSQL."),
+        Password = builder.Configuration["OTW_DATABASE_PASSWORD"]
+            ?? throw new InvalidOperationException("OTW_DATABASE_PASSWORD is required for PostgreSQL."),
+        SearchPath = "otw",
+        SslMode = SslMode.Disable,
+        Timeout = 15,
+        CommandTimeout = 30
+    }.ToString();
+}
+else
+{
+    throw new InvalidOperationException($"Unsupported database provider '{databaseProvider}'.");
+}
 
-builder.Services
-    .AddDataProtection()
-    .PersistKeysToFileSystem(new DirectoryInfo(keyDirectory))
-    .SetApplicationName("OnTheWay.Api");
+var database = new AppDatabase(databaseProvider, connectionString);
+database.Initialize();
+var dataProtectionRepository = new DatabaseXmlRepository(database);
 
-builder.Services.AddSingleton(new AppDatabase(databasePath));
+builder.Services.AddSingleton(database);
+builder.Services.AddSingleton<IXmlRepository>(dataProtectionRepository);
+builder.Services.AddDataProtection().SetApplicationName("OnTheWay.Api");
+builder.Services.Configure<KeyManagementOptions>(options =>
+    options.XmlRepository = dataProtectionRepository);
 builder.Services
     .AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
     .AddCookie(options =>
@@ -90,19 +134,38 @@ builder.Services.AddRateLimiter(options =>
 });
 
 var app = builder.Build();
-app.Services.GetRequiredService<AppDatabase>().Initialize();
 app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
 var unknownAccountHash = PasswordHash.Create(Guid.NewGuid().ToString());
+var bootstrapToken = builder.Configuration["OTW_BOOTSTRAP_TOKEN"];
+if (!string.IsNullOrEmpty(bootstrapToken) && Encoding.UTF8.GetByteCount(bootstrapToken) < 32)
+{
+    throw new InvalidOperationException("OTW_BOOTSTRAP_TOKEN must contain at least 32 UTF-8 bytes.");
+}
+var bootstrapTokenHash = string.IsNullOrEmpty(bootstrapToken)
+    ? null
+    : SHA256.HashData(Encoding.UTF8.GetBytes(bootstrapToken));
 
 app.MapGet("/health", (AppDatabase database) =>
     database.IsHealthy()
         ? Results.Ok(new { status = "ok" })
         : Results.StatusCode(StatusCodes.Status503ServiceUnavailable));
 
-app.MapPost("/api/bootstrap", (BootstrapRequest request, AppDatabase database) =>
+app.MapPost("/api/bootstrap", (BootstrapRequest request, HttpContext context, AppDatabase database) =>
 {
+    if (bootstrapTokenHash is null)
+    {
+        return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+    }
+
+    var suppliedTokenHash = SHA256.HashData(
+        Encoding.UTF8.GetBytes(context.Request.Headers["X-OTW-Bootstrap-Token"].ToString()));
+    if (!CryptographicOperations.FixedTimeEquals(bootstrapTokenHash, suppliedTokenHash))
+    {
+        return Results.Unauthorized();
+    }
+
     if (!RequestValidation.IsValidPerson(request.AdministratorName)
         || !RequestValidation.IsValidEmail(request.Email)
         || !RequestValidation.IsValidPassword(request.Password))
@@ -198,8 +261,7 @@ app.MapPost("/api/organizations", (CreateOrganizationRequest request, AppDatabas
             PasswordHash.Create(request.AdministratorPassword));
         return Results.Created($"/api/organizations/{organization.Id}", organization);
     }
-    catch (Microsoft.Data.Sqlite.SqliteException exception)
-        when (exception.SqliteErrorCode == SqliteErrorCodes.Constraint)
+    catch (DbException exception) when (database.IsUniqueViolation(exception))
     {
         return Results.Conflict(new { error = "The organization name or administrator email is already in use." });
     }
@@ -230,8 +292,7 @@ app.MapPost("/api/schools", (CreateSchoolRequest request, ClaimsPrincipal user, 
             request.Name.Trim());
         return Results.Created($"/api/schools/{school.Id}", school);
     }
-    catch (Microsoft.Data.Sqlite.SqliteException exception)
-        when (exception.SqliteErrorCode == SqliteErrorCodes.Constraint)
+    catch (DbException exception) when (database.IsUniqueViolation(exception))
     {
         return Results.Conflict(new { error = "A school with that name already exists in this organization." });
     }
